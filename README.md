@@ -38,8 +38,8 @@ Photos from a real Pixoo running pxls: Beszel system stats, an animated GIF, and
 
 ## Requirements
 
-- A legacy Pixoo with Bluetooth (16x16) within range of the host
-- A Linux host with Bluetooth. The container needs host networking (Bluetooth sockets only work in the host network namespace) and access to `/dev`
+- A legacy Pixoo with Bluetooth (16x16) within range of the host, or of a [Wi-Fi bridge](#wi-fi-bridge-mode)
+- A Linux host with Bluetooth. The container needs host networking (Bluetooth sockets only work in the host network namespace) and access to `/dev`. Not needed in Wi-Fi bridge mode
 - Docker with Compose
 
 Bluetooth access from inside a container is the fiddly part. pxls runs `privileged` with the host's `/dev` mounted, and binds the display to `/dev/rfcommN` with BlueZ's `rfcomm` tool (included in the image). Narrowing this is on the roadmap.
@@ -56,6 +56,36 @@ Only one thing needs a privilege: binding and releasing the RFCOMM device (and t
 To skip the root start entirely, set `user: "1000:1000"` and `group_add: ["20"]` in compose and make `./data` writable by that user yourself (`sudo chown -R 1000:1000 data`).
 
 The images are built for `linux/amd64` and `linux/arm64`, so a Raspberry Pi works.
+
+### Wi-Fi bridge mode
+
+If the server is out of Bluetooth range of the Pixoo, pxls can reach it through a small TCP bridge near the display instead: pxls sends the same bytes over TCP, and the bridge relays them to the Pixoo over Bluetooth serial. The bridge is meant to be an original (dual-mode) ESP32; its firmware is a separate project. [docs/bridge-protocol.md](docs/bridge-protocol.md) is the contract it implements, and shows a `socat` stand-in bridge you can run today on any Linux machine near the Pixoo.
+
+Switch on the **Device** page (**Connection: Bluetooth | Wi-Fi bridge**), or with `PIXOO_TRANSPORT=tcp` and `PIXOO_BRIDGE_HOST`. Switching at runtime releases the old link and connects the new one; no restart. Bluetooth stays the default.
+
+In Wi-Fi bridge mode pxls runs no Bluetooth tools, so the container needs no `privileged`, no `/dev` mount and no host networking. A minimal compose file:
+
+```yaml
+services:
+  pxls:
+    image: ghcr.io/elekib/pxls:${PXLS_TAG:-latest}
+    container_name: pxls
+    env_file:
+      - .env
+    environment:
+      PORT: 3030
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      PIXOO_TRANSPORT: tcp
+      PIXOO_BRIDGE_HOST: 192.168.1.50   # your bridge
+    ports:
+      - "${PXLS_PORT:-3030}:3030"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+```
+
+The image still contains the BlueZ tools, for Bluetooth mode. Switching such a container back to Bluetooth in the app will not connect, because it has no access to the host's Bluetooth; use the [compose.yaml](compose.yaml) setup for that.
 
 ## Quick start
 
@@ -169,6 +199,11 @@ Incoming webhooks use their own secret instead of a user account (see [Webhooks]
 | `PXLS_TTY_GID` | gid of `dialout` | Group that owns `/dev/rfcommN` on the host |
 | `PXLS_ADAPTER_RESET` | `0` | Set `1` to reset the host's Bluetooth adapter after 3 connect timeouts in a row (`btmgmt power off/on`, falling back to `hciconfig hciN reset`). This drops **every** Bluetooth device on the host, so it is off by default. See [Device link monitoring](#device-link-monitoring) |
 | `PXLS_ADAPTER_INDEX` | `0` | N in `hciN`, the adapter that `PXLS_ADAPTER_RESET` resets |
+| `PIXOO_TRANSPORT` | `bluetooth` | `bluetooth`, or `tcp` for a [Wi-Fi bridge](#wi-fi-bridge-mode). The choice saved on the Device page takes precedence |
+| `PIXOO_BRIDGE_HOST` | empty | IPv4 address or hostname of the bridge (no `http://`, no port). A host saved on the Device page takes precedence |
+| `PIXOO_BRIDGE_PORT` | `8888` | Bridge TCP port |
+| `PIXOO_BRIDGE_CONNECT_TIMEOUT_MS` | `5000` | Bridge connect timeout |
+| `PIXOO_BRIDGE_HTTP_PORT` | `80` | Port of the bridge's optional `/status` and `/reset-bt` endpoint. With `PXLS_ADAPTER_RESET=1` in TCP mode, pxls calls `/reset-bt` instead of resetting the host adapter |
 | `PXLS_PORT` | `3030` | Port for the web UI, API and webhook receiver |
 | `PXLS_AUTH_SECRET` | generated | Optional signing secret for sessions, 32+ characters. By default one is generated on first start and stored in the database |
 | `PXLS_BASE_URL` | derived | Public URL of pxls (for example `https://pxls.example.com`). Set it behind a reverse proxy; `https` makes the session cookie `Secure` |
@@ -208,7 +243,7 @@ Define rules on the **Webhooks** page. Use the **Event Logs** page to inspect in
 
 | Path | Contents |
 |---|---|
-| `web/` | The pxls app: Next.js UI and API, the display engine and render loop (`src/lib/engine`, `src/lib/render`), and the Bluetooth driver (`src/lib/device`, `src/lib/protocol`) |
+| `web/` | The pxls app: Next.js UI and API, the display engine and render loop (`src/lib/engine`, `src/lib/render`), and the device driver: Bluetooth and TCP bridge links (`src/lib/device`), packet encoders (`src/lib/protocol`) |
 | `docs/` | Protocol reference, architecture and versioning |
 | `scripts/` | Optional helper scripts |
 | `compose.yaml` | Run the published image |
@@ -234,6 +269,7 @@ pxls does not ship a weather service. Point `PXLS_WEATHER_URL` at any URL that a
 ## Documentation
 
 - [Bluetooth protocol](docs/protocol.md) (pxls's own driver; per-command verification status and a device test checklist)
+- [Wi-Fi bridge protocol](docs/bridge-protocol.md) (the TCP bridge contract and a `socat` reference bridge)
 - [On the device](docs/gallery.md) (photos of pages on a real Pixoo)
 - [How the app fits together](docs/architecture.md) and [versioning and releases](docs/versioning.md)
 - [Contributing](CONTRIBUTING.md) and [architecture notes](AGENTS.md)

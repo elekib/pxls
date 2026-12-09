@@ -1,22 +1,24 @@
-// The display engine: owns the Bluetooth link inside the Next.js server process.
+// The display engine: owns the device link inside the Next.js server process.
 //
 // One instance per process (see getEngine). Device work goes through run(),
 // which queues calls so the API and the render loop never interleave packets.
 // A failed send or a hangup drops the link and reconnects, backing off from
 // RETRY_MS to MAX_RETRY_MS, unless the user disconnected on purpose (to use
-// the Divoom app). A connect that hangs in the kernel is released on timeout
-// (rfcomm release), and with PXLS_ADAPTER_RESET=1 repeated timeouts reset the
-// Bluetooth adapter.
+// the Divoom app). A connect that hangs is released on timeout (Bluetooth:
+// rfcomm release), and with PXLS_ADAPTER_RESET=1 repeated timeouts reset the
+// Bluetooth adapter (TCP: ask the bridge to redo its Bluetooth link).
 //
-// The MAC comes from the saved config (set with Connect in the UI), falling
-// back to PIXOO_MAC. On every connect the device config is applied. What the
-// display shows is driven by the render loop (lib/render/loop.ts).
+// The link is Bluetooth on this host or a TCP bridge (lib/device/link.ts);
+// nothing here depends on which. Its settings come from the saved config,
+// falling back to the env vars (lib/device/settings.ts). On every connect the
+// device config is applied. What the display shows is driven by the render
+// loop (lib/render/loop.ts).
 
 import { getDb } from "@/lib/db/sqlite";
 import { loadConfig } from "@/lib/config/store";
 import { Pixoo } from "@/lib/device/pixoo";
-import { releaseRfcomm, resetAdapter } from "@/lib/device/bluez";
-import { RfcommTransport } from "@/lib/device/rfcomm";
+import { LinkTimeoutError, type PixooLink, type TransportKind } from "@/lib/device/link";
+import { createLink, resolveLinkSettings } from "@/lib/device/settings";
 import type { Transport } from "@/lib/device/types";
 import { TokenManager } from "@/lib/render/beszel";
 import { renderPage } from "@/lib/render";
@@ -24,7 +26,7 @@ import { RenderLoop } from "@/lib/render/loop";
 import { endTool } from "@/lib/tools/service";
 import { NotificationManager, renderNotification } from "@/lib/webhooks/notifications";
 import { ToolTimer } from "@/lib/tools/state";
-import { readConfig, type EngineConfig } from "./config";
+import { readConfig } from "./config";
 import { applyDeviceConfig } from "./modes";
 
 /** First retry delay. Each failure doubles it up to MAX_RETRY_MS; a connect resets it. */
@@ -32,8 +34,7 @@ export const RETRY_MS = 2000;
 export const MAX_RETRY_MS = 60_000;
 /** Longest a connect attempt may take: opening the Bluetooth serial port blocks until the device answers. */
 export const CONNECT_TIMEOUT_MS = 20_000;
-/** After a timeout, how long to wait for `rfcomm release` to free the blocked open(). */
-export const RELEASE_SETTLE_MS = 5_000;
+export { RELEASE_SETTLE_MS } from "@/lib/device/bluetooth";
 /** Connect timeouts in a row before the adapter is reset (only with PXLS_ADAPTER_RESET=1). */
 export const ADAPTER_RESET_AFTER = 3;
 /**
@@ -50,7 +51,12 @@ export interface EngineStatus {
   device: DeviceStatus;
   error: string | null;
   connectedAt: string | null;
+  /** The Bluetooth MAC in Bluetooth mode; null in TCP mode (the bridge holds it). */
   mac: string | null;
+  /** The transport in use, or that will be used; null when none is configured. */
+  transport: TransportKind | null;
+  /** Transport and target: `bluetooth AA:…:FF ch1`, `tcp 192.168.1.5:8888`. */
+  target: string | null;
   /** The user disconnected on purpose; no automatic reconnect. */
   manualDisconnect: boolean;
   /** When connect attempts started failing, while they still fail. */
@@ -67,27 +73,18 @@ export interface LinkHealth {
   abandoned: number;
 }
 
-export type Connector = (mac: string, onHangup: (e?: Error) => void) => Promise<Transport>;
-
-/** Host-side recovery for a link stuck in the kernel (see lib/device/bluez.ts). */
-export interface LinkControl {
-  /** Unbind the rfcomm TTY so a blocked open() returns. */
-  release(): Promise<void>;
-  /** Power-cycle the Bluetooth adapter; returns how it was done. */
-  resetAdapter(): Promise<string>;
-}
-
 export interface EngineHooks {
-  getMac: () => string | null;
+  /** The link for the saved settings; null when its target (MAC or bridge host) is not set. */
+  getLink: () => PixooLink | null;
   onConnected?: (pixoo: Pixoo) => Promise<void>;
   /** Don't reconnect yet (a tool is running and owns the display). */
   holdReconnect?: () => boolean;
 }
 
 export interface EngineOptions {
-  link: LinkControl;
   maxRetryMs: number;
-  releaseSettleMs: number;
+  /** Overrides the link's own wait after release (for tests). */
+  releaseSettleMs?: number;
 }
 
 const log = (msg: string) => console.log(`[engine] ${msg}`);
@@ -95,17 +92,11 @@ const warn = (msg: string) => console.warn(`[engine] ${msg}`);
 
 class ConnectTimeoutError extends Error {}
 
-/** The BlueZ commands for this engine's rfcomm device and adapter. */
-export function bluezLink(config: EngineConfig): LinkControl {
-  return {
-    release: () => releaseRfcomm(config.rfcommDev),
-    resetAdapter: () => resetAdapter(config.adapterIndex),
-  };
-}
+type Attempt = { since: number; link: PixooLink };
 
 export class Engine {
   private pixoo: Pixoo | null = null;
-  private status: Omit<EngineStatus, "mac" | "manualDisconnect" | "failingSince" | "failedAttempts"> = {
+  private status: Omit<EngineStatus, "mac" | "transport" | "target" | "manualDisconnect" | "failingSince" | "failedAttempts"> = {
     device: "disabled",
     error: null,
     connectedAt: null,
@@ -116,33 +107,32 @@ export class Engine {
   private manual = false;
   /** Bumped on every (re)connect so a stale attempt cannot install its link. */
   private generation = 0;
-  /** MAC for a manual connect that is not saved yet (saved only on success). */
-  private trying: string | null = null;
+  /** Link for a manual connect to a MAC that is not saved yet (saved only on success). */
+  private trying: PixooLink | null = null;
+  /** The link of the current connection or last attempt: release() must reach the sockets it opened. */
+  private active: PixooLink | null = null;
   /**
    * The connect that is running now. Only one at a time, so blocked open()
    * calls cannot pile up on the worker pool. Always cleared when connectWithin
    * returns, so it can never latch.
    */
-  private inFlight: { since: number } | null = null;
+  private inFlight: Attempt | null = null;
   /** Timed-out attempts that are still blocked after release, by start time. */
-  private readonly abandoned = new Set<{ since: number }>();
+  private readonly abandoned = new Set<Attempt>();
   private retryDelay: number;
   private consecutiveTimeouts = 0;
   private readonly failures = new FailureLog();
   private readonly opts: EngineOptions;
 
   constructor(
-    readonly config: EngineConfig,
-    private readonly connector: Connector,
     private readonly hooks: EngineHooks,
     private readonly retryMs = RETRY_MS,
     private readonly connectTimeoutMs = CONNECT_TIMEOUT_MS,
     opts: Partial<EngineOptions> = {},
   ) {
     this.opts = {
-      link: opts.link ?? bluezLink(config),
       maxRetryMs: Math.max(opts.maxRetryMs ?? MAX_RETRY_MS, retryMs),
-      releaseSettleMs: opts.releaseSettleMs ?? RELEASE_SETTLE_MS,
+      releaseSettleMs: opts.releaseSettleMs,
     };
     this.retryDelay = retryMs;
   }
@@ -162,9 +152,12 @@ export class Engine {
 
   getStatus(): EngineStatus {
     const { since, attempts } = this.failures.state();
+    const link = this.trying ?? this.hooks.getLink();
     return {
       ...this.status,
-      mac: this.hooks.getMac(),
+      mac: link?.kind === "bluetooth" ? link.address : null,
+      transport: link?.kind ?? null,
+      target: link?.describe() ?? null,
       manualDisconnect: this.manual,
       failingSince: since === null ? null : new Date(since).toISOString(),
       failedAttempts: attempts,
@@ -195,20 +188,47 @@ export class Engine {
   }
 
   /**
-   * Connect now (the UI's Connect button), to `mac` or the saved MAC. Clears a
-   * manual disconnect. On failure the engine keeps retrying the saved MAC.
+   * Connect now (the UI's Connect button), with `link` (a MAC that is not
+   * saved yet) or the saved settings. Clears a manual disconnect. On failure
+   * the engine keeps retrying the saved settings.
    */
-  async connectNow(mac?: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  async connectNow(link?: PixooLink): Promise<{ ok: true } | { ok: false; error: string }> {
     this.manual = false;
     this.clearRetry();
     await this.drop(null);
-    this.trying = mac ?? null;
+    this.trying = link ?? null;
     try {
       await this.connect();
     } finally {
       this.trying = null;
     }
     return this.pixoo ? { ok: true } : { ok: false, error: this.status.error ?? `device ${this.status.device}` };
+  }
+
+  /**
+   * The connection settings changed: drop the current link, release it if
+   * the target changed (no rfcomm binding or socket is left behind), and
+   * connect with the new settings unless the user disconnected on purpose.
+   */
+  async relink(): Promise<{ ok: true } | { ok: false; error: string }> {
+    const previous = this.active;
+    this.clearRetry();
+    // A connect still in flight must not install its link when it returns.
+    this.generation++;
+    await this.drop(null);
+    const next = this.hooks.getLink();
+    if (previous && previous.describe() !== next?.describe()) {
+      await previous.release().then(
+        () => log(`switched from ${previous.describe()}; released ${previous.releaseName}`),
+        (e) => warn(`switched from ${previous.describe()}; releasing ${previous.releaseName} failed: ${message(e)}`),
+      );
+    }
+    this.active = null;
+    this.consecutiveTimeouts = 0;
+    this.retryDelay = this.retryMs;
+    this.failures.reset();
+    if (this.manual || this.stopped) return { ok: true };
+    return this.connectNow();
   }
 
   /** Release the device (e.g. to use the Divoom app) and stop reconnecting. */
@@ -227,8 +247,8 @@ export class Engine {
       this.schedule(false);
       return;
     }
-    const mac = this.trying ?? this.hooks.getMac();
-    if (!mac) {
+    const link = this.trying ?? this.hooks.getLink();
+    if (!link) {
       this.status = { device: "disabled", error: null, connectedAt: null };
       this.failures.reset();
       return;
@@ -249,15 +269,16 @@ export class Engine {
       const error = `${this.abandoned.size} timed-out connection attempts are still blocked in the kernel (oldest for ${duration(Date.now() - oldest)})`;
       this.status = { device: "error", error, connectedAt: null };
       this.logFailure(error, "abandoned");
-      await this.release();
-      await this.countTimeout();
+      await this.release(this.abandonedLink() ?? link);
+      await this.countTimeout(link);
       this.schedule();
       return;
     }
     const gen = ++this.generation;
+    this.active = link;
     this.status = { ...this.status, device: "connecting" };
     try {
-      const transport = await this.connectWithin(mac, (e) => {
+      const transport = await this.connectWithin(link, (e) => {
         if (gen === this.generation) void this.drop(e ?? new Error("device hung up"));
       });
       if (this.stopped || this.manual || gen !== this.generation) {
@@ -272,32 +293,34 @@ export class Engine {
       this.consecutiveTimeouts = 0;
       const { since, attempts } = this.failures.state();
       this.failures.reset();
-      log(since === null ? `connected to ${mac}` : `connected to ${mac} after ${attempts} failed attempt${attempts === 1 ? "" : "s"} over ${duration(Date.now() - since)}`);
+      const to = link.kind === "bluetooth" ? link.address : link.describe();
+      log(since === null ? `connected to ${to}` : `connected to ${to} after ${attempts} failed attempt${attempts === 1 ? "" : "s"} over ${duration(Date.now() - since)}`);
       if (this.hooks.onConnected) {
         await this.run((p) => this.hooks.onConnected!(p)).catch((e) => log(`applying device config failed: ${message(e)}`));
       }
     } catch (e) {
       if (gen !== this.generation) return;
       this.status = { device: "error", error: message(e), connectedAt: null };
-      const timedOut = e instanceof ConnectTimeoutError;
+      // The link's own connect timeout (TCP) counts like the engine's.
+      const timedOut = e instanceof ConnectTimeoutError || e instanceof LinkTimeoutError;
       this.logFailure(message(e), timedOut ? "timeout" : message(e));
-      if (timedOut) await this.countTimeout();
+      if (timedOut) await this.countTimeout(link);
       this.schedule();
     }
   }
 
   /**
-   * Run the connector for at most connectTimeoutMs. On timeout, release the
-   * rfcomm device to free an open() blocked in the kernel and wait a bounded
-   * time for the attempt to return. If it finishes later, the link it opened
-   * is closed instead of leaked.
+   * Open the link for at most connectTimeoutMs. On timeout, release it (for
+   * Bluetooth, the rfcomm device, which frees an open() blocked in the kernel)
+   * and wait a bounded time for the attempt to return. If it finishes later,
+   * the connection it opened is closed instead of leaked.
    */
-  private async connectWithin(mac: string, onHangup: (e?: Error) => void): Promise<Transport> {
-    const entry = { since: Date.now() };
+  private async connectWithin(link: PixooLink, onHangup: (e?: Error) => void): Promise<Transport> {
+    const entry: Attempt = { since: Date.now(), link };
     this.inFlight = entry;
     let timer: NodeJS.Timeout | undefined;
     try {
-      const attempt = this.connector(mac, onHangup);
+      const attempt = link.open({ onHangup });
       let done = false;
       const settled = attempt.then(
         () => (done = true),
@@ -305,7 +328,7 @@ export class Engine {
       );
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new ConnectTimeoutError(`timed out after ${Math.round(this.connectTimeoutMs / 1000)}s connecting to ${mac}`)),
+          () => reject(new ConnectTimeoutError(`timed out after ${Math.round(this.connectTimeoutMs / 1000)}s connecting to ${link.address}`)),
           this.connectTimeoutMs,
         );
       });
@@ -322,13 +345,14 @@ export class Engine {
     }
   }
 
-  /** Free a timed-out attempt: release the TTY, then give it a bounded time to return. */
-  private async cancel(entry: { since: number }, settled: Promise<unknown>, isDone: () => boolean): Promise<void> {
-    await this.release();
+  /** Free a timed-out attempt: release the link, then give it a bounded time to return. */
+  private async cancel(entry: Attempt, settled: Promise<unknown>, isDone: () => boolean): Promise<void> {
+    await this.release(entry.link);
+    const settleMs = this.opts.releaseSettleMs ?? entry.link.releaseSettleMs;
     let wait: NodeJS.Timeout | undefined;
-    await Promise.race([settled, new Promise<void>((r) => (wait = setTimeout(r, this.opts.releaseSettleMs)))]);
+    await Promise.race([settled, new Promise<void>((r) => (wait = setTimeout(r, settleMs)))]);
     clearTimeout(wait);
-    const dev = `rfcomm${this.config.rfcommDev}`;
+    const dev = entry.link.releaseName;
     if (isDone()) {
       log(`connect timed out; released ${dev} and the blocked open() returned`);
       return;
@@ -340,38 +364,40 @@ export class Engine {
       if (this.abandoned.delete(entry)) log(`an abandoned connect attempt returned after ${duration(Date.now() - entry.since)}`);
     });
     warn(
-      `connect timed out; released ${dev} but open() is still blocked after ${duration(this.opts.releaseSettleMs)}; ` +
+      `connect timed out; released ${dev} but open() is still blocked after ${duration(settleMs)}; ` +
         `abandoning it (${this.abandoned.size} blocked)`,
     );
   }
 
-  private async release(): Promise<void> {
-    await this.opts.link.release().catch((e) => warn(`rfcomm release ${this.config.rfcommDev} failed: ${message(e)}`));
+  private async release(link: PixooLink): Promise<void> {
+    await link.release().catch((e) => warn(`releasing ${link.releaseName} failed: ${message(e)}`));
+  }
+
+  /** The link of the oldest blocked attempt. */
+  private abandonedLink(): PixooLink | null {
+    let oldest: Attempt | null = null;
+    for (const a of this.abandoned) if (!oldest || a.since < oldest.since) oldest = a;
+    return oldest?.link ?? null;
   }
 
   /** Count a connect timeout; reset the adapter after ADAPTER_RESET_AFTER in a row if allowed. */
-  private async countTimeout(): Promise<void> {
+  private async countTimeout(link: PixooLink): Promise<void> {
     this.consecutiveTimeouts++;
     if (this.consecutiveTimeouts < ADAPTER_RESET_AFTER) return;
-    const hci = `hci${this.config.adapterIndex}`;
-    if (!this.config.adapterReset) {
-      if (this.consecutiveTimeouts === ADAPTER_RESET_AFTER) {
-        warn(
-          `${ADAPTER_RESET_AFTER} connect timeouts in a row; the Bluetooth controller may be stuck. ` +
-            `Run \`hciconfig ${hci} reset\` on the host, or set PXLS_ADAPTER_RESET=1 to let pxls reset ${hci}.`,
-        );
-      }
+    const { enabled, name, hint } = link.reset;
+    if (!enabled) {
+      if (this.consecutiveTimeouts === ADAPTER_RESET_AFTER) warn(`${ADAPTER_RESET_AFTER} connect timeouts in a row; ${hint}`);
       return;
     }
     this.consecutiveTimeouts = 0;
-    warn(`${ADAPTER_RESET_AFTER} connect timeouts in a row; resetting Bluetooth adapter ${hci} (PXLS_ADAPTER_RESET=1)`);
+    warn(`${ADAPTER_RESET_AFTER} connect timeouts in a row; resetting ${name} (PXLS_ADAPTER_RESET=1)`);
     try {
-      const how = await this.opts.link.resetAdapter();
-      log(`reset ${hci} with ${how}`);
+      const how = await link.resetAdapter();
+      log(`reset ${name} with ${how}`);
       // A reset usually clears it; try again soon.
       this.retryDelay = this.retryMs;
     } catch (e) {
-      warn(`resetting ${hci} failed: ${message(e)}`);
+      warn(`resetting ${name} failed: ${message(e)}`);
     }
   }
 
@@ -483,18 +509,14 @@ export function getEngine(): Engine {
     const config = readConfig();
     const settings = () => loadConfig(getDb());
     const tools = new ToolTimer();
-    const engine = new Engine(
-      config,
-      (mac, onHangup) => RfcommTransport.connect({ mac, channel: config.channel, dev: config.rfcommDev, onHangup }),
-      {
-        getMac: () => settings().pixoo_mac.trim() || config.mac,
-        // A running tool owns the display: don't overwrite it on reconnect.
-        onConnected: async (p) => {
-          if (!tools.isActive()) await applyDeviceConfig(p, settings().device_config);
-        },
-        holdReconnect: () => tools.isActive(),
+    const engine = new Engine({
+      getLink: () => createLink(resolveLinkSettings(config, settings())),
+      // A running tool owns the display: don't overwrite it on reconnect.
+      onConnected: async (p) => {
+        if (!tools.isActive()) await applyDeviceConfig(p, settings().device_config);
       },
-    );
+      holdReconnect: () => tools.isActive(),
+    });
     const tokens = new TokenManager(settings);
     const notifications = new NotificationManager();
     const loop = new RenderLoop({

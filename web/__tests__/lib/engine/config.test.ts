@@ -17,4 +17,26 @@ describe("readConfig", () => {
   it("ignores an invalid adapter index", () => {
     for (const v of ["-1", "256", "hci0", "1.5"]) expect(readConfig({ PXLS_ADAPTER_INDEX: v }).adapterIndex).toBe(0);
   });
+
+  it("defaults to Bluetooth and reads the bridge settings", () => {
+    expect(readConfig({})).toMatchObject({ transport: "bluetooth", bridgeHost: null, bridgePort: 8888, bridgeConnectTimeoutMs: 5000, bridgeHttpPort: 80 });
+    expect(
+      readConfig({
+        PIXOO_TRANSPORT: "TCP",
+        PIXOO_BRIDGE_HOST: " 192.168.68.20 ",
+        PIXOO_BRIDGE_PORT: "9000",
+        PIXOO_BRIDGE_CONNECT_TIMEOUT_MS: "2500",
+        PIXOO_BRIDGE_HTTP_PORT: "8080",
+      }),
+    ).toMatchObject({ transport: "tcp", bridgeHost: "192.168.68.20", bridgePort: 9000, bridgeConnectTimeoutMs: 2500, bridgeHttpPort: 8080 });
+  });
+
+  it("ignores invalid bridge settings", () => {
+    expect(readConfig({ PIXOO_TRANSPORT: "wifi" }).transport).toBe("bluetooth");
+    for (const h of ["http://10.0.0.2", "10.0.0.2:8888", "10.0.0.256", "bridge/x", "a b"]) {
+      expect(readConfig({ PIXOO_BRIDGE_HOST: h }).bridgeHost).toBeNull();
+    }
+    for (const p of ["0", "65536", "port"]) expect(readConfig({ PIXOO_BRIDGE_PORT: p }).bridgePort).toBe(8888);
+    expect(readConfig({ PIXOO_BRIDGE_CONNECT_TIMEOUT_MS: "10" }).bridgeConnectTimeoutMs).toBe(5000);
+  });
 });

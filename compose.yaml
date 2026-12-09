@@ -2,6 +2,9 @@
 #   cp .env.example .env   # set PIXOO_MAC and TZ
 #   docker compose up -d
 # To build from source instead, add the build overlay (see compose.build.yaml).
+# Using a Wi-Fi bridge (PIXOO_TRANSPORT=tcp) only? The privileged, host-network
+# and /dev settings below are for Bluetooth; see "Wi-Fi bridge mode" in the
+# README for a compose file without them.
 services:
   pxls:
     image: ghcr.io/elekib/pxls:${PXLS_TAG:-latest}

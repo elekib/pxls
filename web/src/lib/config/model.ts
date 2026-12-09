@@ -56,6 +56,45 @@ export const deviceConfig = z.object({
 
 export type DeviceConfig = z.infer<typeof deviceConfig>;
 
+// How pxls reaches the display (see lib/device/link.ts). Each field set here
+// overrides its env var (PIXOO_TRANSPORT, PIXOO_BRIDGE_*), the same way the
+// saved MAC overrides PIXOO_MAC. Admins set it on the Device page.
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+/** An IPv4 address or a hostname: no scheme, port, path or spaces. */
+export function isBridgeHost(host: string): boolean {
+  if (/^[\d.]+$/.test(host)) return IPV4.test(host);
+  return HOSTNAME.test(host);
+}
+
+export const bridgeHost = z.string().trim().refine(isBridgeHost, "Enter an IP address or hostname, without http:// or a port");
+export const tcpPort = z.number().int().min(1).max(65535);
+export const bridgeTimeout = z.number().int().min(500).max(60_000);
+export const transportKind = z.enum(["bluetooth", "tcp"]);
+
+/** A connection settings change from the UI or API. Strict: rejected, not clamped. */
+export const connectionInput = z.object({
+  transport: transportKind,
+  /** Empty clears the saved host (PIXOO_BRIDGE_HOST applies again). */
+  bridge_host: z.union([bridgeHost, z.literal("")]).optional(),
+  bridge_port: tcpPort.optional(),
+  bridge_connect_timeout_ms: bridgeTimeout.optional(),
+});
+export type ConnectionInput = z.infer<typeof connectionInput>;
+
+/** As stored: anything invalid is dropped so the env value applies. */
+export const storedConnection = z
+  .object({
+    transport: transportKind.optional().catch(undefined),
+    bridge_host: bridgeHost.optional().catch(undefined),
+    bridge_port: tcpPort.optional().catch(undefined),
+    bridge_connect_timeout_ms: bridgeTimeout.optional().catch(undefined),
+  })
+  .catch({});
+export type StoredConnection = z.infer<typeof storedConnection>;
+
 export interface BeszelAuth {
   email: string;
   password: string;
@@ -77,6 +116,8 @@ export interface Config {
   enhanced_webhooks: unknown[];
   beszel_auth: BeszelAuth | null;
   beszel_token?: { auth_token: string; last_refresh: number | null } | null;
+  /** Saved connection settings; absent until an admin saves them. Not settable through /api/config. */
+  connection?: StoredConnection;
   [other: string]: unknown;
 }
 
@@ -173,6 +214,8 @@ export function normalizeConfig(raw: unknown): Config {
     beszel_auth: auth && typeof auth === "object" ? { email: asString(auth.email), password: asString(auth.password) } : null,
   };
   if (o.beszel_token == null) delete out.beszel_token;
+  if (o.connection == null) delete out.connection;
+  else out.connection = storedConnection.parse(o.connection);
   return out;
 }
 

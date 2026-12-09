@@ -12,7 +12,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const sha = revision();
   return (
     <AppShell
-      mac={getConfig().pixoo_mac}
+      // In Wi-Fi bridge mode the bridge holds the MAC: show its address instead.
+      mac={status.transport === "tcp" ? (status.target ?? "") : getConfig().pixoo_mac}
       connected={status.device === "connected"}
       username={user.username}
       role={user.role}

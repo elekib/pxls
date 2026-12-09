@@ -5,10 +5,20 @@
 
 import { useRouter } from "next/navigation";
 import { useState, useEffect, useRef } from "react";
-import { connect, disconnect, saveDevice, setBrightness, setScores, setTimezone as saveTimezone } from "@/app/actions/device";
+import { connect, disconnect, saveConnection, saveDevice, setBrightness, setScores, setTimezone as saveTimezone } from "@/app/actions/device";
 import { useToast } from "@/components/Toast";
 import type { DeviceConfig } from "@/lib/config/model";
 import { MdCircle } from 'react-icons/md';
+import { BridgeSettings } from "./BridgeSettings";
+
+export interface ConnectionSettingsView {
+  transport: 'bluetooth' | 'tcp';
+  channel: number;
+  bridge_host: string;
+  bridge_port: number;
+  bridge_http_port: number;
+  host_source: 'app' | 'env' | 'default';
+}
 
 export interface DeviceView {
   pixoo_mac: string;
@@ -16,7 +26,14 @@ export interface DeviceView {
   device_config: DeviceConfig;
 }
 
-export function DevicePage({ config, connected, manualDisconnect }: { config: DeviceView; connected: boolean; manualDisconnect: boolean }) {
+export function DevicePage({ config, connected, manualDisconnect, connection, target: initialTarget }: {
+  config: DeviceView;
+  connected: boolean;
+  manualDisconnect: boolean;
+  connection: ConnectionSettingsView;
+  /** Transport and target in use, e.g. `tcp 192.168.1.50:8888`. */
+  target: string | null;
+}) {
   const onNotify = useToast();
   const router = useRouter();
   const onConfigUpdate = () => router.refresh();
@@ -25,6 +42,11 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
   const [timezone, setTimezone] = useState(config.timezone || '');
   const [isConnected, setIsConnected] = useState(connected);
   const [isManualDisconnect, setIsManualDisconnect] = useState(manualDisconnect);
+  const [target, setTarget] = useState(initialTarget);
+  // The transport chosen in the toggle; it takes effect when saved.
+  const [mode, setMode] = useState(connection.transport);
+  const [switching, setSwitching] = useState(false);
+  useEffect(() => setMode(connection.transport), [connection.transport]);
 
   const [deviceConfig, setDeviceConfig] = useState<DeviceConfig>({
     brightness: config.device_config.brightness || 50,
@@ -77,6 +99,7 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
         const status = await response.json();
         setIsConnected(status.connected);
         setIsManualDisconnect(status.manual_disconnect);
+        setTarget(status.target ?? null);
       } catch (error) {
         setIsConnected(false);
       }
@@ -100,9 +123,10 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
   };
 
   const handleConnect = async () => {
-    // An empty field reconnects to the saved device.
-    const target = newMac.trim() || config.pixoo_mac;
-    if (!target) {
+    // An empty field reconnects to the saved device. In Wi-Fi bridge mode the
+    // bridge holds the MAC: reconnect to it.
+    const target = connection.transport === 'tcp' ? '' : newMac.trim() || config.pixoo_mac;
+    if (!target && connection.transport !== 'tcp') {
       onNotify('Enter MAC address', 'error');
       return;
     }
@@ -190,6 +214,17 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
 
   const mac = config.pixoo_mac || '';
 
+  const switchToBluetooth = async () => {
+    setSwitching(true);
+    const result = await saveConnection({ transport: 'bluetooth' }).finally(() => setSwitching(false));
+    if (result.message) {
+      onNotify(result.message);
+      onConfigUpdate();
+    } else {
+      onNotify(result.error || 'Switch failed', 'error');
+    }
+  };
+
   return (
     <div>
       <h1 className="text-3xl font-bold mb-6">Device</h1>
@@ -204,14 +239,78 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
             <span className="text-ink font-medium">
               {isConnected ? 'Connected' : isManualDisconnect ? 'Disconnected (Manual)' : 'Disconnected'}
             </span>
+            {target && <code className="text-muted text-sm font-mono">{target}</code>}
           </div>
         </div>
-        
+
         <div className="mb-4">
-          <label className="block text-muted text-sm mb-2">Current MAC</label>
-          <code className="block bg-page px-4 py-3 rounded-lg font-mono text-accent text-lg">{mac || 'Not configured'}</code>
+          <label className="block text-muted text-sm mb-2">Connection</label>
+          <div role="radiogroup" aria-label="Connection" className="inline-flex rounded-lg border border-line bg-surface2 p-0.5">
+            {([['bluetooth', 'Bluetooth'], ['tcp', 'Wi-Fi bridge']] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={mode === value}
+                onClick={() => setMode(value)}
+                className={`rounded-md px-4 py-2 text-sm font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent ${
+                  mode === value ? 'bg-ink text-surface' : 'text-ink2 hover:text-ink'
+                }`}
+              >
+                {label}
+                {connection.transport === value && <span className="sr-only"> (in use)</span>}
+              </button>
+            ))}
+          </div>
+          {mode !== connection.transport && (
+            <p className="text-muted text-sm mt-2">
+              {mode === 'tcp'
+                ? 'Enter the bridge address and click Switch to Wi-Fi bridge. pxls releases the Bluetooth link and connects to the bridge.'
+                : 'pxls closes the bridge connection and connects over Bluetooth to the MAC below.'}
+            </p>
+          )}
         </div>
-        
+
+        <div className="mb-4">
+          <label className="block text-muted text-sm mb-2">
+            {mode === 'tcp' ? 'MAC (used in Bluetooth mode; the bridge holds the MAC)' : `Current MAC (RFCOMM channel ${connection.channel})`}
+          </label>
+          <code className={`block bg-page px-4 py-3 rounded-lg font-mono text-lg ${mode === 'tcp' ? 'text-muted' : 'text-accent'}`}>{mac || 'Not configured'}</code>
+        </div>
+
+        {mode === 'bluetooth' && connection.transport === 'tcp' && (
+          <div className="mb-4">
+            <button
+              className="w-full sm:w-auto px-6 py-3 bg-accent text-accent-ink rounded-lg text-base font-semibold cursor-pointer transition-all hover:brightness-110 disabled:opacity-50 disabled:cursor-wait"
+              onClick={switchToBluetooth}
+              disabled={switching}
+            >
+              {switching ? 'Switching...' : 'Switch to Bluetooth'}
+            </button>
+          </div>
+        )}
+
+        {mode === 'tcp' && (
+          <BridgeSettings
+            bridge={connection}
+            active={connection.transport === 'tcp'}
+            onSaved={onConfigUpdate}
+            onNotify={onNotify}
+          />
+        )}
+
+        {mode === 'tcp' && connection.transport === 'tcp' && (
+          <div className="mb-4 flex flex-col sm:flex-row gap-3">
+            {!isConnected && (
+              <button className="flex-1 sm:flex-none px-6 py-3 bg-accent text-accent-ink rounded-lg text-base font-semibold cursor-pointer transition-all hover:brightness-110 disabled:opacity-50 disabled:cursor-wait" onClick={handleConnect} disabled={connecting}>{connecting ? 'Connecting...' : 'Connect'}</button>
+            )}
+            {isConnected && (
+              <button className="flex-1 sm:flex-none px-6 py-3 bg-bad text-bad-ink rounded-lg text-base font-semibold cursor-pointer transition-all hover:brightness-110" onClick={handleDisconnect}>Disconnect</button>
+            )}
+          </div>
+        )}
+
+        {mode === 'bluetooth' && connection.transport === 'bluetooth' && (
         <div className="mb-4">
           <label className="block text-muted text-sm mb-2">Set MAC Address</label>
           <div className="flex flex-col sm:flex-row gap-3">
@@ -235,6 +334,7 @@ export function DevicePage({ config, connected, manualDisconnect }: { config: De
               : "Find in the Divoom app under Device Settings"}
           </p>
         </div>
+        )}
       </div>
 
       <div className="bg-surface rounded-2xl border border-line shadow-card p-6 mb-6">

@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BluetoothLink, type BluetoothLinkOptions } from "@/lib/device/bluetooth";
 import { MemoryTransport } from "@/lib/device/memory";
 import type { Pixoo } from "@/lib/device/pixoo";
-import type { EngineConfig } from "@/lib/engine/config";
-import { Engine, FailureLog, duration, type Connector, type EngineHooks } from "@/lib/engine/engine";
+import type { Transport } from "@/lib/device/types";
+import { Engine, FailureLog, duration, type EngineHooks } from "@/lib/engine/engine";
+
+/** Stands in for RfcommTransport.connect; the rest of the Bluetooth link (release, reset) is real. */
+type Connector = (mac: string, onHangup: (e?: Error) => void) => Promise<Transport>;
 
 // The engine's default link control runs rfcomm / btmgmt / hciconfig. Record
 // those calls instead of touching the host's Bluetooth stack.
@@ -25,7 +29,8 @@ beforeEach(() => {
   procs.onRun = null;
 });
 
-const config: EngineConfig = { mac: null, channel: 1, rfcommDev: 0, debug: false, adapterReset: false, adapterIndex: 0 };
+type BtConfig = Omit<BluetoothLinkOptions, "mac" | "connect" | "exec">;
+const config: BtConfig = { channel: 1, dev: 0, adapterReset: false, adapterIndex: 0 };
 
 function setup(
   opts: {
@@ -35,7 +40,7 @@ function setup(
     connectTimeoutMs?: number;
     retryMs?: number;
     releaseSettleMs?: number;
-    config?: Partial<EngineConfig>;
+    config?: Partial<BtConfig>;
   } = {},
 ) {
   const transports: MemoryTransport[] = [];
@@ -51,10 +56,11 @@ function setup(
       macs.push(m);
       return t;
     });
-  const engine = new Engine({ ...config, ...opts.config }, connect, { getMac: () => mac, ...opts.hooks }, opts.retryMs ?? 10, opts.connectTimeoutMs, {
+  const link = (m: string) => new BluetoothLink({ ...config, ...opts.config, mac: m, connect: (o) => connect(o.mac, o.onHangup!) });
+  const engine = new Engine({ getLink: () => (mac ? link(mac) : null), ...opts.hooks }, opts.retryMs ?? 10, opts.connectTimeoutMs, {
     releaseSettleMs: opts.releaseSettleMs ?? 20,
   });
-  return { engine, transports, hangups, macs, setMac: (m: string | null) => (mac = m) };
+  return { engine, transports, hangups, macs, link, setMac: (m: string | null) => (mac = m) };
 }
 
 const settle = () => new Promise((r) => setTimeout(r, 0));
@@ -131,7 +137,7 @@ describe("Engine", () => {
   it("connects to a new MAC without saving it, and reports failures", async () => {
     let fail = false;
     const macs: string[] = [];
-    const { engine } = setup({
+    const { engine, link } = setup({
       connector: async (m) => {
         macs.push(m);
         if (fail) throw new Error("no route");
@@ -140,9 +146,9 @@ describe("Engine", () => {
     });
     engine.start();
     await vi.waitFor(() => expect(engine.getStatus().device).toBe("connected"));
-    expect(await engine.connectNow("AA:BB:CC:DD:EE:FF")).toEqual({ ok: true });
+    expect(await engine.connectNow(link("AA:BB:CC:DD:EE:FF"))).toEqual({ ok: true });
     fail = true;
-    expect(await engine.connectNow("AA:BB:CC:DD:EE:00")).toEqual({ ok: false, error: "no route" });
+    expect(await engine.connectNow(link("AA:BB:CC:DD:EE:00"))).toEqual({ ok: false, error: "no route" });
     expect(macs).toEqual(["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:00"]);
     // Retries go back to the saved MAC.
     await vi.waitFor(() => expect(macs.at(-1)).toBe("11:22:33:44:55:66"));
@@ -174,14 +180,14 @@ describe("Engine", () => {
 
   it("answers Connect with the timeout instead of hanging", async () => {
     let calls = 0;
-    const { engine } = setup({
+    const { engine, link } = setup({
       connectTimeoutMs: 30,
       connector: async () => (++calls === 1 ? new MemoryTransport() : new Promise<MemoryTransport>(() => {})),
     });
     engine.start();
     await vi.waitFor(() => expect(engine.getStatus().device).toBe("connected"));
     const started = Date.now();
-    const r = await engine.connectNow("11:22:33:44:55:66");
+    const r = await engine.connectNow(link("11:22:33:44:55:66"));
     expect(r).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
     expect(Date.now() - started).toBeLessThan(1000);
     await engine.stop();

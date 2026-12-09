@@ -18,20 +18,22 @@ export async function GET(req: Request) {
     .api.getSession({ headers: req.headers })
     .catch(() => null);
   if (!session) return Response.json({ status: "ok" });
-  const { device } = getEngine().getStatus();
-  return Response.json({ status: "ok", version: version(), revision: revision(), device });
+  const { device, transport, target } = getEngine().getStatus();
+  return Response.json({ status: "ok", version: version(), revision: revision(), device, transport, target });
 }
 
 async function deviceHealth(req: Request): Promise<Response> {
   const me = await requireApi(req);
   if (me instanceof Response) return me;
   const engine = getEngine();
-  const { device, error, connectedAt, manualDisconnect, failingSince, failedAttempts } = engine.getStatus();
+  const { device, error, connectedAt, manualDisconnect, failingSince, failedAttempts, transport, target } = engine.getStatus();
   const up = device === "connected";
   return Response.json(
     {
       status: up ? "ok" : "unavailable",
       device,
+      transport,
+      target,
       error,
       connectedAt,
       manualDisconnect,

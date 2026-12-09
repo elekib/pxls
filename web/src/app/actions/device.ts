@@ -4,7 +4,18 @@
 
 import { revalidatePath } from "next/cache";
 import { currentUser } from "@/lib/auth/session";
-import { applyBrightness, applyScores, connectDevice, disconnectDevice, saveDeviceConfig, saveTimezone, type Outcome } from "@/lib/device/service";
+import {
+  applyBrightness,
+  applyScores,
+  connectDevice,
+  disconnectDevice,
+  saveConnectionSettings,
+  saveDeviceConfig,
+  saveTimezone,
+  testBridge,
+  type Outcome,
+} from "@/lib/device/service";
+import type { ProbeResult } from "@/lib/device/tcp";
 import type { FormState } from "./auth";
 
 const READ_ONLY = { error: "Your account is read-only. Ask an admin for changes." };
@@ -52,4 +63,18 @@ export async function setScores(red: number, blue: number): Promise<FormState> {
 
 export async function setTimezone(tz: string): Promise<FormState> {
   return asAdmin(() => saveTimezone(typeof tz === "string" ? tz : ""));
+}
+
+/** Switch between Bluetooth and the Wi-Fi bridge; `input` is validated by the service. */
+export async function saveConnection(input: unknown): Promise<FormState> {
+  return asAdmin(() => saveConnectionSettings(input));
+}
+
+/** Test a Wi-Fi bridge (no Pixoo command is sent). Admin only: it opens connections from the server. */
+export async function testConnection(input: unknown): Promise<{ error: string } | { result: ProbeResult; target: string }> {
+  const me = await currentUser();
+  if (!me) return { error: "Your session expired. Please sign in again." };
+  if (me.user.role !== "admin") return READ_ONLY;
+  const r = await testBridge(input);
+  return r.ok ? { result: r.result, target: r.target } : { error: r.error };
 }
