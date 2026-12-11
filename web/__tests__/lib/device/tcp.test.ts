@@ -36,7 +36,7 @@ class FakeBridge {
 
   private accept(socket: net.Socket) {
     const c = { socket, bytes: [] as Buffer[], closed: false };
-    socket.on("data", (b) => c.bytes.push(b));
+    socket.on("data", (b) => c.bytes.push(Buffer.from(b)));
     socket.on("close", () => (c.closed = true));
     socket.on("error", () => {});
     this.conns.push(c);
